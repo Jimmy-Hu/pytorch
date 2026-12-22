@@ -1907,6 +1907,22 @@ class FunctionDecoratedByContextlibContextManagerVariable(
         )
 
 
+def unimplemented_undecidable_method_receiver(
+    self: VariableTracker, other: VariableTracker, op: str
+) -> Never:
+    # Receiver identity is not decidable at trace time. Returning
+    # NotImplemented would fall back to comparing the method objects by
+    # identity, which is always False for two separate attribute reads, so
+    # break instead of answering wrongly.
+    unimplemented(
+        gb_type="method comparison with undecidable receiver",
+        context=f"{self} {op} {other}",
+        explanation="Dynamo cannot tell at trace time whether the "
+        "two bound methods share a receiver.",
+        hints=[*graph_break_hints.DIFFICULT],
+    )
+
+
 class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     """Some unsupported user-defined method"""
 
@@ -2005,17 +2021,7 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
 
             same_self = vt_identity_compare(self.im_self, other.im_self)
             if same_self is None:
-                # Receiver identity is not decidable at trace time. Returning
-                # NotImplemented here would fall back to comparing the method
-                # objects by identity, which is always False for two separate
-                # attribute reads, so break instead of answering wrongly.
-                unimplemented(
-                    gb_type="method comparison with undecidable receiver",
-                    context=f"{self} {op} {other}",
-                    explanation="Dynamo cannot tell at trace time whether the "
-                    "two bound methods share a receiver.",
-                    hints=[*graph_break_hints.DIFFICULT],
-                )
+                unimplemented_undecidable_method_receiver(self, other, op)
             equal = same_self.as_python_constant()
 
         return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
@@ -2660,6 +2666,9 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             cells = []
 
             for cell_var in self.closure.items:  # type: ignore[attr-defined]
+                if tx.output.side_effects.is_deleted_cell(cell_var):
+                    cells.append(types.CellType())
+                    continue
                 # Get the cell contents from side_effects or pre_existing_contents
                 # load_cell will replay the side-effects
                 cell_contents = tx.output.side_effects.load_cell(cell_var)
@@ -3812,6 +3821,32 @@ class MethodTypeVariable(VariableTracker):  # noqa: RVT001
         "__self__": Member(lambda s, _: s.obj, readonly_setter),
         "__func__": Member(lambda s, _: s.fn, readonly_setter),
     }
+
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        # method_richcompare (Objects/classobject.c): only == and != against
+        # another method; functions by PyObject_RichCompareBool, then
+        # receivers by identity.
+        if op not in ("__eq__", "__ne__"):
+            return variables.ConstantVariable.create(NotImplemented)
+        if isinstance(other, MethodTypeVariable):
+            other_fn, other_self = other.fn, other.obj
+        elif isinstance(other, UserMethodVariable):
+            other_fn, other_self = other.im_func, other.im_self
+        else:
+            return variables.ConstantVariable.create(NotImplemented)
+
+        from .object_protocol import generic_richcompare_bool, vt_identity_compare
+
+        same_fn = generic_richcompare_bool(tx, self.fn, other_fn, "__eq__")
+        equal = same_fn.as_python_constant()
+        if equal:
+            same_self = vt_identity_compare(self.obj, other_self)
+            if same_self is None:
+                unimplemented_undecidable_method_receiver(self, other, op)
+            equal = same_self.as_python_constant()
+        return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("types", "MethodType"))
@@ -5052,7 +5087,10 @@ class PyTreeTreeIsLeafFunctionVariable(UserFunctionVariable):
     ) -> bool:
         if is_leaf is not None and is_leaf(tree):
             return True
-        return _get_node_type(tree) not in SUPPORTED_NODES
+        node_type = type(tree)
+        if node_type in SUPPORTED_NODES:
+            return False
+        return not (issubclass(node_type, tuple) and is_namedtuple_class(node_type))
 
     When is_leaf is None (the common case), we can optimize by not tracing into the function.
     When is_leaf is not None, we fall back to regular tracing since it requires executing user code.
@@ -5078,8 +5116,8 @@ class PyTreeTreeIsLeafFunctionVariable(UserFunctionVariable):
         if not is_leaf.is_constant_none():
             return super().call_function(tx, args, kwargs)
 
-        # Optimize the case where is_leaf is None
-        # return _get_node_type(tree) not in SUPPORTED_NODES
+        # Optimize the case where is_leaf is None. The result is the same as
+        # _get_node_type(tree) not in SUPPORTED_NODES
         tree = args[0]
         from .builder import SourcelessBuilder
 
